@@ -1,8 +1,4 @@
-//! Security helpers for untrusted URLs (port of `utils/url.py` + transcribe guards).
-//!
-//! Literal-IP tricks (`127.1`, `2130706433`, `0x7f000001`, octal forms,
-//! full-width homoglyphs), userinfo disguises, blocked internal hostnames,
-//! DNS-resolution checks and redirect re-validation for in-process fetches.
+//! URL/SSRF validation, DNS pinning, and redirect-checked fetches.
 
 use reach_core::{ReachError, Result};
 use std::net::{IpAddr, SocketAddr};
@@ -38,14 +34,7 @@ fn ssrf(message: &str) -> ReachError {
     ReachError::new("BAD_INPUT", message)
 }
 
-/// Parse a literal IPv4 host using the full `inet_aton` grammar, no DNS.
-///
-/// The C resolver behind child tools accepts more than the canonical
-/// dotted-quad form: `127.1`, `2130706433`, `0x7f000001` and `0177.0.0.1`
-/// all reach 127.0.0.1, and `0xA9FEA9FE` reaches the cloud metadata
-/// endpoint. Parsing with the same grammar keeps those shorthands from
-/// slipping past the private-address check. This is literal parsing only —
-/// no name is resolved here.
+/// Parse a literal IPv4/IPv6 host including legacy `inet_aton` shorthands (no DNS).
 pub fn literal_ip(host: &str) -> Option<IpAddr> {
     // Canonical IPv4 / IPv6 first.
     if let Ok(ip) = host.parse::<IpAddr>() {
@@ -105,45 +94,17 @@ fn inet_aton(host: &str) -> Option<std::net::Ipv4Addr> {
     Some(std::net::Ipv4Addr::from(octets))
 }
 
-/// True when the (literal) host denotes a private/loopback/reserved address.
-///
-/// Mirrors the upstream check `is_private or is_loopback or is_link_local or
-/// is_reserved or is_multicast or is_unspecified`, with the IANA
-/// special-purpose ranges spelled out explicitly (Rust's `is_private` is
-/// narrower than Python's).
+/// True if a literal IP is private, loopback, link-local, or reserved.
 pub fn is_private_ip(host: &str) -> bool {
     let Some(ip) = literal_ip(host) else {
         return false;
     };
     match ip {
-        IpAddr::V4(v4) => {
-            let o = u32::from_be_bytes(v4.octets());
-            let in_range = |net: u32, bits: u8| {
-                let mask = if bits == 0 {
-                    0
-                } else {
-                    u32::MAX << (32 - bits)
-                };
-                (o & mask) == (net & mask)
-            };
-            v4.is_loopback() // 127/8
-                || v4.is_link_local() // 169.254/16
-                || v4.is_multicast() // 224/4
-                || v4.is_unspecified() // 0.0.0.0
-                || in_range(0xFF00_0000, 8) // 255/8 (broadcast)
-                || in_range(0x0A00_0000, 8) // 10/8 private
-                || in_range(0x6440_0000, 10) // 100.64/10 shared
-                || in_range(0xAC10_0000, 12) // 172.16/12 private
-                || in_range(0xC000_0000, 24) // 192.0.0/24
-                || in_range(0xC000_0200, 24) // 192.0.2/24 TEST-NET-1
-                || in_range(0xC058_6300, 24) // 192.88.99/24 6to4 relay
-                || in_range(0xC0A8_0000, 16) // 192.168/16 private
-                || in_range(0xC612_0000, 15) // 198.18/15 benchmarking
-                || in_range(0xC633_6400, 24) // 198.51.100/24 TEST-NET-2
-                || in_range(0xCB00_7100, 24) // 203.0.113/24 TEST-NET-3
-                || in_range(0xF000_0000, 4) // 240/4 reserved
-        }
+        IpAddr::V4(v4) => is_private_v4(v4),
         IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_private_v4(v4);
+            }
             let s = v6.segments();
             v6.is_loopback()
                 || v6.is_multicast()
@@ -151,8 +112,37 @@ pub fn is_private_ip(host: &str) -> bool {
                 || (s[0] & 0xFE00) == 0xFC00 // unique local fc00::/7
                 || (s[0] & 0xFFC0) == 0xFE80 // link local fe80::/10
                 || (s[0] == 0x2001 && s[1] == 0x0DB8) // documentation
+                || (s[0] == 0x0064 && s[1] == 0xFF9B) // NAT64
         }
     }
+}
+
+fn is_private_v4(v4: std::net::Ipv4Addr) -> bool {
+    let o = u32::from_be_bytes(v4.octets());
+    let in_range = |net: u32, bits: u8| {
+        let mask = if bits == 0 {
+            0
+        } else {
+            u32::MAX << (32 - bits)
+        };
+        (o & mask) == (net & mask)
+    };
+    v4.is_loopback() // 127/8
+        || v4.is_link_local() // 169.254/16
+        || v4.is_multicast() // 224/4
+        || v4.is_unspecified() // 0.0.0.0
+        || in_range(0xFF00_0000, 8) // 255/8 (broadcast)
+        || in_range(0x0A00_0000, 8) // 10/8 private
+        || in_range(0x6440_0000, 10) // 100.64/10 shared
+        || in_range(0xAC10_0000, 12) // 172.16/12 private
+        || in_range(0xC000_0000, 24) // 192.0.0/24
+        || in_range(0xC000_0200, 24) // 192.0.2/24 TEST-NET-1
+        || in_range(0xC058_6300, 24) // 192.88.99/24 6to4 relay
+        || in_range(0xC0A8_0000, 16) // 192.168/16 private
+        || in_range(0xC612_0000, 15) // 198.18/15 benchmarking
+        || in_range(0xC633_6400, 24) // 198.51.100/24 TEST-NET-2
+        || in_range(0xCB00_7100, 24) // 203.0.113/24 TEST-NET-3
+        || in_range(0xF000_0000, 4) // 240/4 reserved
 }
 
 /// Port of upstream `normalize_public_http_url` (utils/url.py): normalize a
@@ -174,7 +164,11 @@ pub fn normalize_public_http_url(url: &str) -> Result<String> {
     };
     // Raw authority checks before any lenient parsing.
     let authority = raw_authority(&with_scheme);
-    if authority.is_empty() || authority.contains('\\') || authority.contains('%') {
+    if authority.is_empty()
+        || authority.contains('\\')
+        || authority.contains('%')
+        || authority.contains('@')
+    {
         return Err(ssrf("SSRF blocked: only public http(s) URLs are allowed"));
     }
     let parsed = url::Url::parse(&with_scheme)
@@ -189,6 +183,7 @@ pub fn normalize_public_http_url(url: &str) -> Result<String> {
     let host = parsed
         .host_str()
         .unwrap_or("")
+        .to_ascii_lowercase()
         .trim_end_matches('.')
         .to_string();
     if host.is_empty() {
@@ -312,9 +307,7 @@ pub fn host_matches(url: &str, domains: &[&str]) -> bool {
     domain_matches(host, domains)
 }
 
-/// Resolve `host` and require every address to be a public, unicast one.
-/// Returns the verified socket addresses (used to pin connections, closing
-/// the DNS-rebinding window between check and connect).
+/// Resolve `host` and reject any non-public address. Returns verified addrs for DNS pinning.
 pub async fn check_host_public(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         if is_private_ip(host) {
@@ -344,9 +337,7 @@ pub async fn check_host_public(host: &str, port: u16) -> Result<Vec<SocketAddr>>
     Ok(addrs)
 }
 
-/// SSRF-guarded in-process GET: validates every URL (including each redirect
-/// hop) as a public http(s) target, DNS-checks the host, pins the resolved
-/// addresses, caps the body and honors the timeout.
+/// SSRF-guarded GET with per-hop redirect validation, DNS pinning, and body cap.
 pub async fn safe_fetch(url: &str, max_bytes: u64, timeout: Duration) -> Result<Vec<u8>> {
     let validator = |candidate: &str| -> Result<()> {
         assert_safe_public_url(candidate).map(|_| ())?;
@@ -362,12 +353,7 @@ pub async fn safe_fetch(url: &str, max_bytes: u64, timeout: Duration) -> Result<
     fetch_following(url, max_bytes, timeout, &validator, true).await
 }
 
-/// Redirect-following GET with per-hop re-validation. `hop_validator` approves
-/// every URL before the request (including each `Location` target); when
-/// `dns_pin` is set the host is DNS-resolved, checked public and the
-/// connection pinned to the verified addresses. Production code uses
-/// [`safe_fetch`]; tests may inject a custom validator. The validator must be
-/// `Sync` so the returned future stays `Send` for the dispatcher.
+/// Redirect-following GET with per-hop validation and optional DNS pinning.
 pub async fn fetch_following(
     url: &str,
     max_bytes: u64,
@@ -386,8 +372,9 @@ pub async fn fetch_following(
                 .ok_or_else(|| ssrf("SSRF blocked: URL host is missing"))?
                 .to_string();
             let port = parsed.port_or_known_default().unwrap_or(443);
-            let mut builder =
-                reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+            let mut builder = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(timeout.min(Duration::from_secs(10)));
             if dns_pin {
                 let addrs = check_host_public(&host, port).await?;
                 if !addrs.is_empty() {

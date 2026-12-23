@@ -71,3 +71,9 @@ Windows uses the WebSocket browser lifecycle, matching upstream's Windows
 behaviour. POSIX additionally has watcher-owned CDP pipes. A cross-target
 compile is not a Linux/macOS runtime test, and configured CI is not an observed
 CI run; the verification docs state exactly which of those has happened.
+
+## Public-web `meta.access.note` parity
+
+`dispatch.rs` preserves the upstream Chinese `meta.access.note` string on
+public-web fallback responses to maintain exact contract parity with the
+pinned Agent-Reach 1.6.1 build.

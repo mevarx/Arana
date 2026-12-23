@@ -1,25 +1,5 @@
-//! Structured extraction for rendered pages.
-//!
-//! This is an additive, read-only capability adapted from Scrapling's
-//! `Selector`/`Convertor` pipeline (BSD-3-Clause, commit `8864137`):
-//!
-//! - CSS selection over the parsed document (`Selector.css`);
-//! - hidden-content removal before selection: inline `display:none`,
-//!   `visibility:hidden`, zero `opacity`/`font-size`/`height`/`width`,
-//!   `aria-hidden`, `hidden` and `<template>` (`Convertor._sanitize_for_ai`);
-//! - zero-width and control-character scrubbing (`_sanitize_for_ai`);
-//! - adaptive relocation: a saved element fingerprint is scored against every
-//!   element when the original selector returns nothing (`Selector.relocate`).
-//!
-//! The fingerprint is stored under `state_dir/extract/<sha256>.json`, keyed by
-//! the fragment-free URL and the selector. Text similarity uses a character
-//! bigram Dice coefficient instead of Python's `difflib.SequenceMatcher`; the
-//! scoring weights and the 40% acceptance threshold are preserved, and the
-//! plausible elements within 80% of the best score are returned so a selector
-//! that matched a list still yields the list. A relocation also needs an
-//! identity signal (class, id, text, or tag+parent), not just structure.
-//!
-//! This module never fetches; the caller supplies rendered HTML.
+//! Structured CSS extraction over rendered HTML (adapted from Scrapling, BSD-3-Clause).
+//! Removes hidden/noise content and supports `--adaptive` element relocation via saved fingerprints.
 
 use crate::Result;
 use ego_tree::NodeRef;

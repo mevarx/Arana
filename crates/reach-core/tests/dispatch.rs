@@ -85,6 +85,37 @@ async fn final_stops_fallback_and_rate_limit_is_channel_wide() {
     assert!(out["error"]["hint"].as_str().unwrap().contains("seconds"));
 }
 #[tokio::test]
+async fn held_state_lock_never_turns_success_into_busy() {
+    let d = tempfile::tempdir().unwrap();
+    let s = Store::new(d.path());
+    let _held = reach_core::state::FileLock::try_acquire(d.path(), "reach-state-write").unwrap();
+    let b = script(vec![Ok(vec![json!({"text":"fine"})])]);
+    let out = run(&b, &s, &req()).await;
+    assert_eq!(out["ok"], true, "{out}");
+    assert_eq!(out["backend"], "first");
+}
+#[tokio::test]
+async fn rate_limit_honours_retry_after() {
+    let d = tempfile::tempdir().unwrap();
+    let s = Store::new(d.path());
+    let limited = ReachError::new("RATE_LIMITED", "HTTP 429").with_retry_after(Some("1"));
+    let b = script(vec![Err(limited)]);
+    run(&b, &s, &req()).await;
+    assert_eq!(s.load().unwrap()["cooldowns"]["test"]["retry_after"], 1);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let b = script(vec![Ok(vec![])]);
+    assert_eq!(run(&b, &s, &req()).await["ok"], true);
+}
+#[test]
+fn retry_after_parsing_is_clamped() {
+    use reach_core::parse_retry_after;
+    assert_eq!(parse_retry_after("120"), Some(120));
+    assert_eq!(parse_retry_after("0"), Some(1));
+    assert_eq!(parse_retry_after("999999"), Some(3600));
+    assert_eq!(parse_retry_after("Thu, 01 Jan 1970 00:00:00 GMT"), Some(1));
+    assert_eq!(parse_retry_after("soon"), None);
+}
+#[tokio::test]
 async fn real_failure_beats_missing_setup_and_fingerprint_repairs_pause() {
     let d = tempfile::tempdir().unwrap();
     let s = Store::new(d.path());

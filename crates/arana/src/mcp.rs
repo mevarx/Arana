@@ -1,13 +1,5 @@
-//! Read-only stdio MCP server.
-//!
-//! One transport (newline-delimited JSON-RPC 2.0 on stdin/stdout, diagnostics
-//! on stderr) and four tools: `list_capabilities`, `read_url`, `read_many` and `search`.
-//!
-//! Tool calls reuse the CLI validators (`urlsec::normalize_public_http_url`,
-//! `input::validate`) and the ordered dispatcher, and are restricted to the
-//! public `web/read` and `web/search` actions. There is no way to name a
-//! channel, a backend, a browser profile, a management command or a shell:
-//! logins, installs, updates and browser control stay outside this interface.
+//! Read-only stdio MCP server (newline-delimited JSON-RPC 2.0).
+//! Exposes `list_capabilities`, `read_url`, `read_many`, and `search` over public `web` actions only.
 
 use async_trait::async_trait;
 use reach_core::{envelope, ReachError, Result};
@@ -458,7 +450,9 @@ fn tool_specs() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "url": {"type": "string", "description": "Public http(s) URL to read.", "maxLength": MAX_URL_CHARS}
+                    "url": {"type": "string", "description": "Public http(s) URL to read.", "maxLength": MAX_URL_CHARS},
+                    "offset": {"type": "integer", "description": "Character offset to start reading from (for paging long documents).", "minimum": 0, "default": 0},
+                    "max_chars": {"type": "integer", "description": "Maximum characters to return per item.", "minimum": 1, "maximum": MAX_ITEM_TEXT, "default": MAX_ITEM_TEXT}
                 },
                 "required": ["url"],
                 "additionalProperties": false
@@ -650,9 +644,56 @@ async fn run_tool(
             Ok(tools.capabilities().await)
         }
         "read_url" => {
-            reject_unknown(object, &["url"])?;
+            reject_unknown(object, &["url", "offset", "max_chars"])?;
             let target = public_target(object.get("url").and_then(Value::as_str))?;
-            tools.read_url(&target, limits.tool_deadline).await
+            let offset = match object.get("offset") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(
+                    v.as_u64()
+                        .ok_or_else(|| ReachError::new("BAD_INPUT", "offset must be a non-negative integer"))?
+                        as usize,
+                ),
+            };
+            let max_chars = match object.get("max_chars") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(
+                    v.as_u64()
+                        .filter(|n| *n >= 1 && (*n as usize) <= limits.max_item_text)
+                        .ok_or_else(|| {
+                            ReachError::new(
+                                "BAD_INPUT",
+                                format!(
+                                    "max_chars must be an integer between 1 and {}",
+                                    limits.max_item_text
+                                ),
+                            )
+                        })? as usize,
+                ),
+            };
+            let mut payload = tools.read_url(&target, limits.tool_deadline).await?;
+            if (offset.is_some() || max_chars.is_some()) && payload.get("ok") == Some(&json!(true))
+            {
+                let start = offset.unwrap_or(0);
+                let cap = max_chars.unwrap_or(limits.max_item_text);
+                if let Some(items) = payload.get_mut("items").and_then(Value::as_array_mut) {
+                    if let Some(first) = items.first_mut() {
+                        if let Some(text) = first.get("text").and_then(Value::as_str) {
+                            let slice = reach_core::passage::paginate(text, start, cap);
+                            first["text"] = json!(slice.text);
+                            if !payload["meta"].is_object() {
+                                payload["meta"] = json!({});
+                            }
+                            payload["meta"]["pagination"] = json!({
+                                "offset": slice.offset,
+                                "total_chars": slice.total_chars,
+                                "next_offset": slice.next_offset,
+                                "truncated": slice.truncated,
+                            });
+                        }
+                    }
+                }
+            }
+            Ok(payload)
         }
         "search" => {
             reject_unknown(object, &["query", "limit"])?;

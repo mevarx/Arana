@@ -1,6 +1,7 @@
+mod agentmail;
+mod feed;
 mod management;
 mod mcp;
-mod agentmail;
 use async_trait::async_trait;
 use reach_core::{
     clock::Clock,
@@ -60,10 +61,8 @@ fn root() -> PathBuf {
     canonical_root(&raw)
 }
 
-/// Resolve the symlinks that already exist in the state root's own path, so a
-/// root below a platform-symlinked directory (macOS `/var` and `/tmp`) is
-/// usable. Links created *inside* the state tree are still refused by the
-/// state guard, because only the root is resolved here.
+/// Resolve existing symlinks in the state root (e.g. macOS `/var`).
+/// Links inside the state tree are still rejected by the state guard.
 fn canonical_root(path: &Path) -> PathBuf {
     let mut existing = path.to_path_buf();
     let mut missing: Vec<std::ffi::OsString> = Vec::new();
@@ -216,11 +215,7 @@ pub(crate) enum ActionSurface {
     PublicMcp,
 }
 
-/// Execute one action from already-parsed JSON parameters.
-///
-/// The CLI and the MCP server share this path, so argument validation, the
-/// dispatcher, deadlines and the error model are identical. Only the CLI can
-/// reach `only_backend` and `verbose`; the MCP layer never passes either.
+/// Shared execution path for CLI and MCP actions. Only CLI may set `only_backend` or `verbose`.
 pub(crate) async fn invoke_action(
     ch: &reach_channels::Channel,
     name: &str,
@@ -333,12 +328,237 @@ pub(crate) async fn invoke_action(
         paced: browser,
         fingerprint,
     };
+    let is_public_mcp_read =
+        matches!(surface, ActionSurface::PublicMcp) && ch.name == "web" && name == "read";
+    let cache = reach_core::cache::PageCache::new(root);
+    let cache_url = params["target"].as_str().unwrap_or("");
+    if is_public_mcp_read && !cache_url.is_empty() {
+        if let Some(hit) = cache.get(cache_url, reach_core::cache::DEFAULT_MAX_AGE) {
+            let age = hit.age_seconds(reach_core::cache::now_epoch());
+            let mut items = hit.items;
+            for item in &mut items {
+                if !item["raw"].is_object() {
+                    item["raw"] = json!({});
+                }
+                item["raw"]["content_sha256"] = json!(hit.content_sha256);
+                item["raw"]["fetched_at"] = json!(hit.fetched_at);
+            }
+            let mut out = reach_core::envelope(
+                Some(&ch.name),
+                Some(name),
+                Some(&hit.backend),
+                items,
+                0,
+                vec![json!({"backend": hit.backend, "result": "cache_hit"})],
+                None,
+            );
+            out["meta"]["cache"] = json!({
+                "hit": true,
+                "fetched_at": hit.fetched_at,
+                "age_seconds": age,
+                "content_sha256": hit.content_sha256,
+            });
+            return out;
+        }
+    }
     let runtime = Runtime {
         root: root.into(),
         verbose,
         browser,
     };
-    dispatch::run(&runtime, &store, &request).await
+    let mut out = dispatch::run(&runtime, &store, &request).await;
+    if is_public_mcp_read && out["ok"] == true && !cache_url.is_empty() {
+        let backend = out["backend"].as_str().unwrap_or("unknown").to_string();
+        if let Some(items) = out["items"].as_array() {
+            if let Ok(saved) = cache.put(cache_url, &backend, items) {
+                if let Some(items_mut) = out["items"].as_array_mut() {
+                    for item in items_mut {
+                        if !item["raw"].is_object() {
+                            item["raw"] = json!({});
+                        }
+                        item["raw"]["content_sha256"] = json!(saved.content_sha256);
+                        item["raw"]["fetched_at"] = json!(saved.fetched_at);
+                    }
+                }
+                out["meta"]["cache"] = json!({
+                    "hit": false,
+                    "fetched_at": saved.fetched_at,
+                    "age_seconds": 0,
+                    "content_sha256": saved.content_sha256,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// `arana find <url> <query>` — local BM25 passage search over cached/fetched text.
+async fn find_command(args: &[String], root: &Path) -> Value {
+    let started = Instant::now();
+    let elapsed = || started.elapsed().as_millis() as u64;
+    let fail = |error: ReachError| {
+        reach_core::envelope(
+            Some("web"),
+            Some("find"),
+            None,
+            vec![],
+            elapsed(),
+            vec![],
+            Some(error),
+        )
+    };
+    let usage = "usage: arana find <url> <query> [--top K] [--max-age SECONDS] [--no-cache]";
+    let mut url: Option<String> = None;
+    let mut query: Option<String> = None;
+    let mut top_k = 5usize;
+    let mut max_age = reach_core::cache::DEFAULT_MAX_AGE;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--top" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    return fail(ReachError::new("BAD_INPUT", "--top requires a number"));
+                };
+                match v.parse::<usize>().ok().filter(|n| (1..=20).contains(n)) {
+                    Some(n) => top_k = n,
+                    None => {
+                        return fail(ReachError::new(
+                            "BAD_INPUT",
+                            "--top must be between 1 and 20",
+                        ))
+                    }
+                }
+            }
+            "--max-age" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    return fail(ReachError::new(
+                        "BAD_INPUT",
+                        "--max-age requires seconds",
+                    ));
+                };
+                match v.parse::<u64>() {
+                    Ok(secs) => max_age = Duration::from_secs(secs),
+                    Err(_) => {
+                        return fail(ReachError::new(
+                            "BAD_INPUT",
+                            "--max-age must be a non-negative integer",
+                        ))
+                    }
+                }
+            }
+            "--no-cache" => max_age = Duration::ZERO,
+            flag if flag.starts_with("--") => {
+                return fail(ReachError::new(
+                    "BAD_INPUT",
+                    format!("unknown flag '{flag}'; {usage}"),
+                ));
+            }
+            positional => {
+                if url.is_none() {
+                    url = Some(positional.to_string());
+                } else if query.is_none() {
+                    query = Some(positional.to_string());
+                } else {
+                    return fail(ReachError::new(
+                        "BAD_INPUT",
+                        format!("unexpected argument '{positional}'; {usage}"),
+                    ));
+                }
+            }
+        }
+        i += 1;
+    }
+    let (Some(raw_url), Some(query)) = (url, query) else {
+        return fail(ReachError::new("BAD_INPUT", usage));
+    };
+    let target = match reach_channels::urlsec::normalize_public_http_url(&raw_url) {
+        Ok(u) => u,
+        Err(e) => return fail(ReachError::new("BAD_INPUT", e.to_string())),
+    };
+    let cache = reach_core::cache::PageCache::new(root);
+    let (text, backend, cache_hit, content_sha256, fetched_at) =
+        if let Some(hit) = cache.get(&target, max_age) {
+            let combined = hit
+                .items
+                .iter()
+                .filter_map(|it| it.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            (
+                combined,
+                hit.backend,
+                true,
+                Some(hit.content_sha256),
+                Some(hit.fetched_at),
+            )
+        } else {
+            let Some(web) = reach_channels::channel("web") else {
+                return fail(ReachError::new("UPSTREAM_BROKEN", "web channel missing"));
+            };
+            let res = invoke_action(
+                web,
+                "read",
+                json!({"target": target}),
+                Duration::from_secs(30),
+                None,
+                ActionSurface::Cli { verbose: false },
+                root,
+            )
+            .await;
+            if res["ok"] != true {
+                let mut out = res;
+                out["action"] = json!("find");
+                return out;
+            }
+            let backend = res["backend"].as_str().unwrap_or("unknown").to_string();
+            let items = res["items"].as_array().cloned().unwrap_or_default();
+            let saved = cache.put(&target, &backend, &items).ok();
+            let combined = items
+                .iter()
+                .filter_map(|it| it.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            (
+                combined,
+                backend,
+                false,
+                saved.as_ref().map(|s| s.content_sha256.clone()),
+                saved.as_ref().map(|s| s.fetched_at.clone()),
+            )
+        };
+
+    let passages = reach_core::passage::find_passages(&text, &query, top_k, 800);
+    let items: Vec<Value> = passages
+        .into_iter()
+        .map(|p| {
+            reach_core::make_item(
+                None,
+                Some(target.clone()),
+                None,
+                fetched_at.clone(),
+                Some(p.text.clone()),
+                json!({
+                    "score": (p.score * 1000.0).round() / 1000.0,
+                    "offset": p.offset,
+                    "end_offset": p.end_offset,
+                    "content_sha256": content_sha256,
+                }),
+            )
+        })
+        .collect();
+    let mut out = reach_core::envelope(
+        Some("web"),
+        Some("find"),
+        Some(&backend),
+        items,
+        elapsed(),
+        vec![json!({"backend": backend, "result": if cache_hit { "cache_hit" } else { "ok" }})],
+        None,
+    );
+    out["meta"]["cache"] = json!({"hit": cache_hit, "content_sha256": content_sha256, "fetched_at": fetched_at});
+    out
 }
 /// Resolve browser routing without launching or inspecting a browser session.
 fn browser_route(args: &[String], root: &Path) -> Result<Value> {
@@ -476,11 +696,7 @@ fn configure(args: &[String], root: &Path) -> Result<Value> {
     state::atomic_write(&root.join("config.yaml"), bytes.as_bytes())?;
     Ok(json!({"key":key,"configured":true}))
 }
-/// `arana extract` — read-only structured extraction from a rendered page.
-///
-/// This is a post-parity command, not one of the frozen Agent-Reach actions:
-/// it does not change `arana channels`, and it is not exposed over public MCP
-/// (which stays on the Jina/Exa HTTP allowlist).
+/// `arana extract` — structured extraction from rendered pages (CLI-only, outside catalog).
 async fn extract_command(args: &[String], root: &Path) -> Value {
     use reach_channels::extract::{self, Options};
 
@@ -753,6 +969,8 @@ async fn execute(args: &[String]) -> Value {
         }
         "configure" => mgmt("configure", configure(&args[1..], &root)),
         "extract" => extract_command(&args[1..], &root).await,
+        "feed" => feed::command(&args[1..]).await,
+        "find" => find_command(&args[1..], &root).await,
         "agentmail" => agentmail::command(&args[1..], &root).await,
         "mcp" => bad(
             None,

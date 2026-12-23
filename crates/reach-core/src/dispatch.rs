@@ -84,15 +84,14 @@ where
         tokio::select! {out=&mut future=>return out,_=tokio::time::sleep(left.min(Duration::from_millis(100)).max(Duration::from_millis(1)))=>{}}
     }
 }
-fn paused(store: &Store, r: &Request, b: &str) -> Result<Option<(ReachError, u64)>> {
-    let v = store.load()?;
-    let row = &v["backend_health"][&r.channel][&r.action][b];
+fn paused(state: &Value, r: &Request, b: &str) -> Option<(ReachError, u64)> {
+    let row = &state["backend_health"][&r.channel][&r.action][b];
     if row["fingerprint"].as_str() != Some(&r.fingerprint) {
-        return Ok(None);
+        return None;
     }
     let code = row["code"].as_str().unwrap_or("");
     let left = ttl(code) - stamp_age(&row["at"]);
-    Ok(if left > 0.0 {
+    if left > 0.0 {
         Some((
             ReachError::new(
                 code,
@@ -102,13 +101,13 @@ fn paused(store: &Store, r: &Request, b: &str) -> Result<Option<(ReachError, u64
         ))
     } else {
         None
-    })
+    }
 }
-fn cooldown(store: &Store, channel: &str) -> Result<Option<ReachError>> {
-    let v = store.load()?;
+fn cooldown(state: &Value, channel: &str) -> Option<ReachError> {
     for k in ["cooldowns", "setup_failures"] {
-        let row = &v[k][channel];
-        let left = RATE_LIMIT_SECONDS - stamp_age(&row["at"]);
+        let row = &state[k][channel];
+        let window = row["retry_after"].as_f64().unwrap_or(RATE_LIMIT_SECONDS);
+        let left = window - stamp_age(&row["at"]);
         if row["code"] == "RATE_LIMITED" && left > 0.0 {
             let mut e = ReachError::new(
                 "RATE_LIMITED",
@@ -118,10 +117,10 @@ fn cooldown(store: &Store, channel: &str) -> Result<Option<ReachError>> {
                 "Wait {} seconds before retrying this channel.",
                 left as u64 + 1
             );
-            return Ok(Some(e));
+            return Some(e);
         }
     }
-    Ok(None)
+    None
 }
 fn remember(store: &Store, r: &Request, b: &str, error: Option<&ReachError>) -> Result<()> {
     store.mutate(|v|{
@@ -130,8 +129,30 @@ fn remember(store: &Store, r: &Request, b: &str, error: Option<&ReachError>) -> 
     if !channel[&r.channel][&r.action].is_object(){channel[&r.channel][&r.action]=json!({});}
     let health=&mut channel[&r.channel][&r.action];
     if let Some(e)=error{if ttl(&e.code)>0.0{health[b]=json!({"code":e.code,"at":epoch(),"fingerprint":r.fingerprint});}}else{health.as_object_mut().unwrap().remove(b);}
-    if error.is_some_and(|e|e.code=="RATE_LIMITED"){v["cooldowns"][&r.channel]=json!({"code":"RATE_LIMITED","message":"Platform reported a rate limit","at":epoch()});}
+    if error.is_some_and(|e|e.code=="RATE_LIMITED"){
+        let seconds=error.and_then(|e|e.retry_after).unwrap_or(RATE_LIMIT_SECONDS as u64);
+        v["cooldowns"][&r.channel]=json!({"code":"RATE_LIMITED","message":"Platform reported a rate limit","at":epoch(),"retry_after":seconds});
+    }
 })
+}
+/// Retry briefly on `BUSY`, then log to stderr so bookkeeping never fails a read.
+async fn remember_soft(store: &Store, r: &Request, b: &str, error: Option<&ReachError>) {
+    let start = Instant::now();
+    loop {
+        match remember(store, r, b, error) {
+            Ok(()) => return,
+            Err(e) if e.code == "BUSY" && start.elapsed() < Duration::from_millis(500) => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(e) => {
+                eprintln!(
+                    "arana: backend health not recorded for {}/{}/{b}: {e}",
+                    r.channel, r.action
+                );
+                return;
+            }
+        }
+    }
 }
 pub async fn pace(store: &Store, channel: &str, clock: &Clock) -> Result<()> {
     let _lock = FileLock::wait(&store.root, &format!("pace:{channel}"), clock.remaining()).await?;
@@ -170,7 +191,8 @@ pub async fn run<B: Backend>(backend: &B, store: &Store, r: &Request) -> Value {
     let mut errors = vec![];
     let mut cached = vec![];
     let outcome:Result<Option<Value>>=async{
-        if let Some(e)=cooldown(store,&r.channel)?{return Err(e);}
+        let initial_state = store.load()?;
+        if let Some(e)=cooldown(&initial_state,&r.channel){return Err(e);}
         let public_only=r.only_backend.as_deref()==Some("public-web");
         let public_first=r.public.is_some()&&r.only_backend.is_none()&&!r.added;
         if public_only||public_first{
@@ -183,15 +205,16 @@ pub async fn run<B: Backend>(backend: &B, store: &Store, r: &Request) -> Value {
         let selected:Vec<_>=r.backends.iter().filter(|b|r.only_backend.as_ref().is_none_or(|only|only==*b)).collect();
         if selected.is_empty(){return Err(ReachError::new("BAD_INPUT",format!("no backend named '{}'",r.only_backend.as_deref().unwrap_or(""))));}
         let _permit=backend.slot(&r.channel,&clock).await?;
-        if let Some(e)=cooldown(store,&r.channel)?{return Err(e);}
+        let state = store.load()?;
+        if let Some(e)=cooldown(&state,&r.channel){return Err(e);}
         let mut paced=false;
         for b in selected{
-            if r.only_backend.is_none(){if let Some((e,left))=paused(store,r,b)?{attempts.push(json!({"backend":b,"result":e.code,"skipped":true,"retry_after_seconds":left,"message":e.message}));cached.push(e);continue;}}
+            if r.only_backend.is_none(){if let Some((e,left))=paused(&state,r,b){attempts.push(json!({"backend":b,"result":e.code,"skipped":true,"retry_after_seconds":left,"message":e.message}));cached.push(e);continue;}}
             if clock.remaining().is_zero(){let e=ReachError::new("TIMEOUT","no time left for this backend");attempts.push(json!({"backend":b,"result":e.code}));errors.push(e);break;}
             if r.paced&&!paced&&matches!(r.action.as_str(),"search"|"jobs"){pace(store,&r.channel,&clock).await?;paced=true;}
             match deadline(backend.call(&r.channel,&r.action,b,&r.params,clock.remaining()),&clock).await{
-                Ok(items)=>{attempts.push(json!({"backend":b,"result":"ok"}));remember(store,r,b,None)?;return Ok(Some(envelope(Some(&r.channel),Some(&r.action),Some(b),items,elapsed(start),attempts.clone(),None)));}
-                Err(e)=>{attempts.push(json!({"backend":b,"result":e.code,"message":e.message}));remember(store,r,b,Some(&e))?;let stop=e.is_final();errors.push(e);if stop{break;}}
+                Ok(items)=>{attempts.push(json!({"backend":b,"result":"ok"}));remember_soft(store,r,b,None).await;return Ok(Some(envelope(Some(&r.channel),Some(&r.action),Some(b),items,elapsed(start),attempts.clone(),None)));}
+                Err(e)=>{attempts.push(json!({"backend":b,"result":e.code,"message":e.message}));remember_soft(store,r,b,Some(&e)).await;let stop=e.is_final();errors.push(e);if stop{break;}}
             }
         }
         let failures:Vec<_>=errors.iter().chain(cached.iter()).collect();

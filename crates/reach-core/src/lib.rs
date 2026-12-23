@@ -1,8 +1,10 @@
 //! Unified contracts and resilient dispatch primitives.
 pub mod acceptance;
+pub mod cache;
 pub mod clock;
 pub mod dispatch;
 pub mod input;
+pub mod passage;
 pub mod state;
 #[cfg(windows)]
 mod windows_acl;
@@ -16,6 +18,22 @@ pub struct ReachError {
     pub code: String,
     pub message: String,
     pub hint: String,
+    /// Upstream pause for `RATE_LIMITED` (seconds); excluded from JSON output.
+    #[serde(skip)]
+    pub retry_after: Option<u64>,
+}
+/// Longest honoured upstream pause; also the default when none is reported.
+pub const MAX_RETRY_AFTER_SECONDS: u64 = 3600;
+/// Parse HTTP `Retry-After` (delta-seconds or RFC 2822), clamped to `1..=MAX_RETRY_AFTER_SECONDS`.
+pub fn parse_retry_after(value: &str) -> Option<u64> {
+    let value = value.trim();
+    let seconds = if let Ok(n) = value.parse::<u64>() {
+        n
+    } else {
+        let at = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+        (at.timestamp() - chrono::Utc::now().timestamp()).max(0) as u64
+    };
+    Some(seconds.clamp(1, MAX_RETRY_AFTER_SECONDS))
 }
 impl ReachError {
     pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
@@ -25,7 +43,13 @@ impl ReachError {
             code,
             message: scrub(&message.into()).trim().chars().take(500).collect(),
             hint,
+            retry_after: None,
         }
+    }
+    /// Attach an upstream `Retry-After` header value, if it parses.
+    pub fn with_retry_after(mut self, header: Option<&str>) -> Self {
+        self.retry_after = header.and_then(parse_retry_after);
+        self
     }
     pub fn is_final(&self) -> bool {
         matches!(

@@ -1,14 +1,5 @@
-//! Additive AgentMail support for agent-owned email aliases.
-//!
-//! This is deliberately outside the frozen 14-channel / 40-action catalog and
-//! outside public MCP. It shells out to the `agentmail` CLI with an explicit
-//! argument vector, reads the API key only from `AGENTMAIL_API_KEY`, and never
-//! writes the key to Arana state, logs, or output.
-//!
-//! Scope: an agent can create or inspect its own alias, read mail, and pull
-//! verification codes out of an inbox. Arana does not sign into third-party
-//! sites, click links, follow instructions found in email, or send mail in
-//! this first integration.
+//! AgentMail CLI integration (outside frozen catalog and public MCP).
+//! Reads `AGENTMAIL_API_KEY` from the environment only; never persists it.
 
 use async_trait::async_trait;
 use reach_core::{envelope, ReachError, Result};
@@ -112,8 +103,34 @@ async fn call(arguments: &[&str], key: &str) -> Result<Value> {
         Ok(child) => child,
         Err(error) => return Err(ReachError::from(error)),
     };
-    let status = match tokio::time::timeout(CLI_TIMEOUT, child.wait()).await {
-        Ok(result) => result.map_err(ReachError::from)?,
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let wait_and_drain = async {
+        let read_stdout = async {
+            let mut buf = Vec::new();
+            if let Some(pipe) = stdout_pipe.take() {
+                pipe.take(MAX_OUTPUT_BYTES as u64 + 1)
+                    .read_to_end(&mut buf)
+                    .await
+                    .map_err(ReachError::from)?;
+            }
+            Ok::<Vec<u8>, ReachError>(buf)
+        };
+        let read_stderr = async {
+            let mut buf = Vec::new();
+            if let Some(pipe) = stderr_pipe.take() {
+                pipe.take(4097)
+                    .read_to_end(&mut buf)
+                    .await
+                    .map_err(ReachError::from)?;
+            }
+            Ok::<Vec<u8>, ReachError>(buf)
+        };
+        let wait_child = async { child.wait().await.map_err(ReachError::from) };
+        tokio::try_join!(wait_child, read_stdout, read_stderr)
+    };
+    let (status, stdout, stderr) = match tokio::time::timeout(CLI_TIMEOUT, wait_and_drain).await {
+        Ok(result) => result?,
         Err(_) => {
             let _ = child.kill().await;
             return Err(ReachError::new(
@@ -122,20 +139,6 @@ async fn call(arguments: &[&str], key: &str) -> Result<Value> {
             ));
         }
     };
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    if let Some(pipe) = child.stdout.take() {
-        pipe.take(MAX_OUTPUT_BYTES as u64 + 1)
-            .read_to_end(&mut stdout)
-            .await
-            .map_err(ReachError::from)?;
-    }
-    if let Some(pipe) = child.stderr.take() {
-        pipe.take(4097)
-            .read_to_end(&mut stderr)
-            .await
-            .map_err(ReachError::from)?;
-    }
     if stdout.len() > MAX_OUTPUT_BYTES {
         return Err(ReachError::new(
             "UPSTREAM_BROKEN",

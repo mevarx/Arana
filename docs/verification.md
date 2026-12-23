@@ -38,7 +38,7 @@ python -m unittest discover -s scripts/tests -p "test_*.py"
 
 # published asset set: exactly one zip plus sidecar per platform, expected
 # archive contents, and a plugin version matching the tag
-python scripts/verify_release_assets.py --dir dist --tag v0.3.0
+python scripts/verify_release_assets.py --dir dist --tag v0.3.3
 
 # live probes (real network, isolated state, failures preserved)
 python scripts/smoke.py --binary target/release/arana.exe

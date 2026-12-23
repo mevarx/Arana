@@ -1,8 +1,4 @@
-//! Bounded HTTP for native backends.
-//!
-//! One shared client (rustls), per-request timeouts driven by the caller's
-//! remaining budget, and a hard body cap so a hostile or broken upstream cannot
-//! exhaust memory. Errors map onto the core error codes via `From<reqwest::Error>`.
+//! Shared bounded HTTP client (rustls) for native backends.
 
 use crate::Result;
 use reach_core::ReachError;
@@ -98,9 +94,10 @@ pub async fn get_text(
     }
     let response = request.send().await?;
     let status = response.status();
+    let retry = retry_after_header(&response);
     let bytes = read_bounded(response, max_bytes).await?;
     if !status.is_success() {
-        return Err(status_error(status.as_u16(), &bytes));
+        return Err(status_error(status.as_u16(), retry.as_deref()));
     }
     body_capped(&bytes, max_bytes)
 }
@@ -118,9 +115,10 @@ pub async fn get_bytes(
     }
     let response = request.send().await?;
     let status = response.status();
+    let retry = retry_after_header(&response);
     let bytes = read_bounded(response, max_bytes).await?;
     if !status.is_success() {
-        return Err(status_error(status.as_u16(), &bytes));
+        return Err(status_error(status.as_u16(), retry.as_deref()));
     }
     if bytes.len() > max_bytes {
         return Err(ReachError::new(
@@ -161,21 +159,30 @@ pub async fn post_json_text(
     }
     let response = request.send().await?;
     let status = response.status();
+    let retry = retry_after_header(&response);
     let bytes = read_bounded(response, max_bytes).await?;
     if !status.is_success() {
-        return Err(status_error(status.as_u16(), &bytes));
+        return Err(status_error(status.as_u16(), retry.as_deref()));
     }
     body_capped(&bytes, max_bytes)
 }
 
-fn status_error(status: u16, _body: &[u8]) -> ReachError {
+fn retry_after_header(response: &reqwest::Response) -> Option<String> {
+    response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
+}
+
+fn status_error(status: u16, retry_after: Option<&str>) -> ReachError {
     let reason = reqwest::StatusCode::from_u16(status)
         .ok()
         .and_then(|code| code.canonical_reason())
         .unwrap_or("Unknown status");
     match status {
         404 => ReachError::new("NOT_FOUND", format!("HTTP 404: {reason}")),
-        429 => ReachError::new("RATE_LIMITED", "HTTP 429"),
+        429 => ReachError::new("RATE_LIMITED", "HTTP 429").with_retry_after(retry_after),
         _ => ReachError::new("UPSTREAM_BROKEN", format!("HTTP {status}: {reason}")),
     }
 }
@@ -237,7 +244,8 @@ pub async fn get_capture_cookies(
     }
     let response = request.send().await?;
     if !response.status().is_success() {
-        return Err(status_error(response.status().as_u16(), &[]));
+        let retry = retry_after_header(&response);
+        return Err(status_error(response.status().as_u16(), retry.as_deref()));
     }
     let mut pairs = Vec::new();
     for header in response.headers().get_all("set-cookie") {

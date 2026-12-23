@@ -134,7 +134,7 @@ async fn api_get(
     match response.status {
         200..=299 => Ok(response.body),
         404 => Err(ReachError::new("NOT_FOUND", "GitHub API returned HTTP 404")),
-        429 => Err(rate_limited()),
+        429 => Err(rate_limited(response.retry_after.as_deref())),
         403 => {
             let exhausted = response
                 .rate_limit_remaining
@@ -142,7 +142,7 @@ async fn api_get(
                 .map(|value| value.trim() == "0")
                 .unwrap_or(false);
             if exhausted || response.retry_after.is_some() {
-                Err(rate_limited())
+                Err(rate_limited(response.retry_after.as_deref()))
             } else {
                 Err(ReachError::new(
                     "UPSTREAM_BROKEN",
@@ -157,11 +157,12 @@ async fn api_get(
     }
 }
 
-fn rate_limited() -> ReachError {
+fn rate_limited(retry_after: Option<&str>) -> ReachError {
     ReachError::new(
         "RATE_LIMITED",
         "GitHub API rate limit (60/hour without a token)",
     )
+    .with_retry_after(retry_after)
 }
 
 async fn gh_get(path: &str, timeout: Duration, accept: &str) -> Result<String> {

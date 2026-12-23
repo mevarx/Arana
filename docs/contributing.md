@@ -23,8 +23,19 @@ cargo build --workspace --release --locked
 cargo test --workspace --locked
 ```
 
-On Windows the `stable-x86_64-pc-windows-gnullvm` toolchain is known good when
-the GNU binaries are not; the build needs no C++ toolchain.
+### Windows toolchain
+
+`ring` (pulled in by rustls) compiles C code, so every Windows toolchain needs a
+C compiler and linker:
+
+| Toolchain | Also install |
+|---|---|
+| `stable-x86_64-pc-windows-msvc` (recommended) | Visual Studio Build Tools with the "Desktop development with C++" workload |
+| `stable-x86_64-pc-windows-gnullvm` | [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) on `PATH` (provides `x86_64-w64-mingw32-clang`) |
+| `stable-x86_64-pc-windows-gnu` | MSYS2 MinGW-w64 GCC on `PATH` (provides `gcc.exe`) |
+
+Errors such as ``linker `x86_64-w64-mingw32-clang` not found`` or
+`failed to find tool "gcc.exe"` mean the matching row above is missing.
 
 ## Test discipline
 

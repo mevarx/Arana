@@ -51,6 +51,10 @@ fn private_ip_covers_loopback_linklocal_reserved_and_shorthands() {
         "172.16.0.1",
         "fd00::1",
         "::1",
+        "::ffff:127.0.0.1",
+        "::ffff:169.254.169.254",
+        "::ffff:10.0.0.1",
+        "64:ff9b::127.0.0.1",
         "224.0.0.1",
         "255.255.255.255",
     ] {

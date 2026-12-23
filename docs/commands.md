@@ -145,6 +145,18 @@ Login requires per-invocation `--approve-login`, an HTTPS URL, and an exact
 reads one line from stdin. See the [AgentMail guide](agentmail.md) for guards,
 selectors, and the conservative authentication hint.
 
+## Feeds and passage search
+
+Additive, read-only post-parity verbs outside the frozen 40-action catalog and public MCP:
+
+```sh
+arana feed <url> [--limit N] [--timeout SECONDS]
+arana find <url> <query> [--top K] [--max-age SECONDS] [--no-cache]
+```
+
+- `feed` parses RSS 2.0, Atom, and JSON Feed (with one level of HTML `<link rel="alternate">` autodiscovery) through the SSRF-guarded fetcher (`2 MiB` cap).
+- `find` searches a cached or freshly fetched page locally using BM25 and returns ranked passages with character offsets (`raw.offset`, `raw.end_offset`) and `content_sha256` provenance.
+
 ## MCP server
 
 ```
