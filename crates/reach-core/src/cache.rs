@@ -196,14 +196,19 @@ mod tests {
         let first = cache
             .put("https://example.com/1", "jina", &[json!({"text": text})])
             .unwrap();
-        std::thread::sleep(Duration::from_millis(20));
+        let first_path = cache.entry_path("https://example.com/1");
+        let older = SystemTime::now() - Duration::from_secs(60);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&first_path)
+            .unwrap()
+            .set_modified(older)
+            .unwrap();
         let _second = cache
             .put("https://example.com/2", "jina", &[json!({"text": text})])
             .unwrap();
         assert!(!first.content_sha256.is_empty());
-        let first_size = fs::metadata(cache.entry_path("https://example.com/1"))
-            .unwrap()
-            .len();
+        let first_size = fs::metadata(&first_path).unwrap().len();
         cache.prune(first_size).unwrap();
         assert!(cache
             .get("https://example.com/1", DEFAULT_MAX_AGE)
