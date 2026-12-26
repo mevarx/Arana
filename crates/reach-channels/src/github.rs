@@ -219,7 +219,7 @@ async fn gh_get(path: &str, timeout: Duration, accept: &str) -> Result<String> {
         ));
     }
     if stderr.contains("rate limit") {
-        return Err(rate_limited());
+        return Err(rate_limited(None));
     }
     let tail = String::from_utf8_lossy(&output.stderr)
         .lines()
