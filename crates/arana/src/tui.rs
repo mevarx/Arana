@@ -648,6 +648,10 @@ fn render_channels(frame: &mut Frame, app: &App, area: Rect) {
                 .map(|(name, _)| name.as_str())
                 .collect::<Vec<_>>()
                 .join(" -> ");
+            let timeout = action
+                .timeout
+                .map(|t| format!("(timeout {t}s)"))
+                .unwrap_or_default();
             lines.push(Line::from(vec![
                 Span::styled(
                     format!("  {} ", action.name),
@@ -655,7 +659,7 @@ fn render_channels(frame: &mut Frame, app: &App, area: Rect) {
                         .fg(Color::Green)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::raw(format!("(timeout {}s)", action.timeout)),
+                Span::raw(timeout),
             ]));
             lines.push(Line::from(format!("    backends: {backends}")));
             if !action.params.is_empty() {
