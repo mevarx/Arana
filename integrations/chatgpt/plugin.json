@@ -1,0 +1,33 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "arana-evidence-audit",
+  "version": "1.0.0",
+  "description": "Audit Arana JSON exports for missing sources, partial results, and extraction drift.",
+  "author": {"name": "mevarx", "url": "https://github.com/mevarx"},
+  "homepage": "https://arana.mevarx.xyz/",
+  "repository": "https://github.com/mevarx/Arana",
+  "license": "MIT",
+  "keywords": ["research", "source audit", "evidence", "data quality"],
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "Arana Evidence Audit",
+        "shortDescription": "Audit Arana research exports",
+        "longDescription": "Turn Arana research exports you provide into an evidence table. See which sources returned usable text, which reads failed, and which extracts were truncated or matched adaptively. Compare two extraction runs without confusing selector changes with source changes. This skill does not fetch pages or run the Arana CLI.",
+        "developerName": "mevarx",
+        "category": "Productivity",
+        "capabilities": ["Audit batch read results", "Compare structured extraction runs"],
+        "websiteURL": "https://arana.mevarx.xyz/",
+        "supportURL": "https://github.com/mevarx/Arana/issues",
+        "defaultPrompt": [
+          "Audit this Arana read_many export and tell me which sources returned usable evidence.",
+          "Compare these two Arana extract exports and flag truncation or adaptive matches."
+        ],
+        "composerIcon": "./assets/icon.png",
+        "logo": "./assets/icon.png"
+      },
+      "onboardingSkill": "./skills/arana-evidence-audit/SKILL.md",
+      "publication": {"release_notes": "Initial skills-only edition for auditing Arana exports. No local executable or MCP server is required."}
+    }
+  }
+}

@@ -9,6 +9,9 @@
 /.upstream-venv/
 /.upstream-home/
 
+# Generated ChatGPT Directory upload
+/arana-chatgpt-plugin.zip
+
 # Scratch state root used by local CLI probes
 /.arana-test/
 
