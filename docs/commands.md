@@ -157,6 +157,14 @@ arana find <url> <query> [--top K] [--max-age SECONDS] [--no-cache]
 - `feed` parses RSS 2.0, Atom, and JSON Feed (with one level of HTML `<link rel="alternate">` autodiscovery) through the SSRF-guarded fetcher (`2 MiB` cap).
 - `find` searches a cached or freshly fetched page locally using BM25 and returns ranked passages with character offsets (`raw.offset`, `raw.end_offset`) and `content_sha256` provenance.
 
+## Terminal UI
+
+```sh
+arana tui
+```
+
+Opens an interactive, read-only terminal UI (`ratatui` + `crossterm`) with four tabs: **Channels** (catalog browser), **Reader** (`read`, `search`, `feed`, and `find` modes), **Cache** (cached pages with age, size, and `content_sha256`), and **Health** (state, cooldowns, and backend pauses). Use `Tab` / `1`-`4` to switch tabs, `/` to edit input, `m` to cycle Reader mode, `j`/`k` to scroll, `r` to refresh, and `q` / `Esc` to quit.
+
 ## MCP server
 
 ```

@@ -201,7 +201,10 @@ mod tests {
             .put("https://example.com/2", "jina", &[json!({"text": text})])
             .unwrap();
         assert!(!first.content_sha256.is_empty());
-        cache.prune(600).unwrap();
+        let first_size = fs::metadata(cache.entry_path("https://example.com/1"))
+            .unwrap()
+            .len();
+        cache.prune(first_size).unwrap();
         assert!(cache
             .get("https://example.com/1", DEFAULT_MAX_AGE)
             .is_none());

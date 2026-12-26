@@ -2,6 +2,7 @@ mod agentmail;
 mod feed;
 mod management;
 mod mcp;
+mod tui;
 use async_trait::async_trait;
 use reach_core::{
     clock::Clock,
@@ -977,6 +978,11 @@ async fn execute(args: &[String]) -> Value {
             Some("mcp"),
             "mcp takes no arguments; it speaks MCP over stdio",
         ),
+        "tui" => bad(
+            None,
+            Some("tui"),
+            "tui takes no arguments; it opens the interactive terminal UI",
+        ),
         "read" => {
             let synthetic = json!({"params":[{"name":"target","type":"str","required":true,"default":null}],"timeout":30});
             let parsed = match input::parse(&synthetic, &args[1..]) {
@@ -1072,6 +1078,13 @@ async fn main() {
     if args.len() == 1 && args[0] == "mcp" {
         if let Err(e) = mcp::serve_stdio(&root()).await {
             eprintln!("arana mcp: {e}");
+            std::process::exit(1);
+        }
+        std::process::exit(0);
+    }
+    if args.len() == 1 && args[0] == "tui" {
+        if let Err(e) = tui::run(&root()).await {
+            eprintln!("arana tui: {e}");
             std::process::exit(1);
         }
         std::process::exit(0);
